@@ -1,0 +1,644 @@
+name: Widget APK
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Imza anahtari
+        run: |
+          if [ ! -f keystore/hava.jks ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/hava.jks -storepass havahava -keypass havahava -alias hava -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Hava" -storetype JKS
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add keystore/hava.jks
+            git commit -m "Imza anahtari"
+            git push
+          fi
+
+      - name: Projeyi olustur
+        run: |
+          mkdir -p android && cd android
+          M=app/src/main
+          J=$M/java/tr/hava/widget
+          export R=$M/res
+          mkdir -p $J $R/layout $R/xml $R/drawable $R/values $R/mipmap-anydpi-v26
+          cp ../keystore/hava.jks app/hava.keystore
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "HavaWidget"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'tr.hava.widget'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'tr.hava.widget'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              signingConfigs {
+                  rel {
+                      storeFile file('hava.keystore')
+                      storePassword 'havahava'
+                      keyAlias 'hava'
+                      keyPassword 'havahava'
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.rel
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <receiver
+                      android:name=".WeatherWidget"
+                      android:exported="true"
+                      android:label="@string/app_name">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package tr.hava.widget;
+
+          import android.Manifest;
+          import android.annotation.SuppressLint;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.GeolocationPermissions;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+
+              static final String URL = "https://antepli27300-oss.github.io/Hava/";
+              private static final int REQ_LOC = 7;
+
+              private WebView web;
+              private GeolocationPermissions.Callback pendingCallback;
+              private String pendingOrigin;
+
+              private static final String SYNC_JS =
+                      "(function(){try{var v=localStorage.getItem('hv_place');" +
+                      "if(v&&v!==window.__hvLast){window.__hvLast=v;HavaApp.setPlace(v);}}catch(e){}})();";
+              private static final String WATCH_JS =
+                      "(function(){if(window.__hvWatch)return;window.__hvWatch=setInterval(function(){" + SYNC_JS + "},3000);})();";
+
+              @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.parseColor("#1f3b63"));
+                  getWindow().setNavigationBarColor(Color.parseColor("#1f3b63"));
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.parseColor("#1f6fd1"));
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setGeolocationEnabled(true);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+                  web.addJavascriptInterface(new Bridge(), "HavaApp");
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri u = request.getUrl();
+                          String host = u.getHost() == null ? "" : u.getHost();
+                          if (host.endsWith("github.io")) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) { }
+                          return true;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          view.evaluateJavascript(WATCH_JS, null);
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                          if (hasLocation()) {
+                              callback.invoke(origin, true, false);
+                          } else {
+                              pendingOrigin = origin;
+                              pendingCallback = callback;
+                              askLocation();
+                          }
+                      }
+                  });
+
+                  if (!hasLocation()) askLocation();
+                  if (savedInstanceState != null) web.restoreState(savedInstanceState);
+                  else web.loadUrl(URL);
+              }
+
+              private boolean hasLocation() {
+                  return checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                          || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void askLocation() {
+                  requestPermissions(new String[]{
+                          Manifest.permission.ACCESS_FINE_LOCATION,
+                          Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOC);
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode != REQ_LOC) return;
+                  boolean ok = hasLocation();
+                  if (pendingCallback != null) {
+                      pendingCallback.invoke(pendingOrigin, ok, false);
+                      pendingCallback = null;
+                      pendingOrigin = null;
+                  } else if (ok && web != null) {
+                      web.reload();
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  if (web != null) web.evaluateJavascript(SYNC_JS, null);
+                  super.onPause();
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  if (web != null) web.saveState(outState);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web != null && web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+
+              class Bridge {
+                  @JavascriptInterface
+                  public void setPlace(String json) {
+                      Prefs.savePlace(getApplicationContext(), json);
+                      WeatherWidget.updateAll(getApplicationContext());
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/Prefs.java <<'EOF'
+          package tr.hava.widget;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          import org.json.JSONObject;
+
+          final class Prefs {
+              private Prefs() { }
+
+              static SharedPreferences sp(Context c) {
+                  return c.getSharedPreferences("hava", Context.MODE_PRIVATE);
+              }
+
+              static void savePlace(Context c, String json) {
+                  try {
+                      JSONObject o = new JSONObject(json);
+                      sp(c).edit()
+                              .putFloat("lat", (float) o.getDouble("lat"))
+                              .putFloat("lon", (float) o.getDouble("lon"))
+                              .putString("name", o.optString("name", "Konum"))
+                              .apply();
+                  } catch (Exception ignored) { }
+              }
+
+              static double lat(Context c) { return sp(c).getFloat("lat", 40.77f); }
+              static double lon(Context c) { return sp(c).getFloat("lon", 29.92f); }
+              static String name(Context c) { return sp(c).getString("name", "Kocaeli"); }
+
+              static void saveCache(Context c, String json, String time) {
+                  sp(c).edit().putString("cache", json).putString("cacheTime", time).apply();
+              }
+              static String cache(Context c) { return sp(c).getString("cache", null); }
+              static String cacheTime(Context c) { return sp(c).getString("cacheTime", ""); }
+          }
+          EOF
+
+          cat > $J/Wx.java <<'EOF'
+          package tr.hava.widget;
+
+          final class Wx {
+              private Wx() { }
+
+              static String kind(int c) {
+                  if (c == 0 || c == 1) return "clear";
+                  if (c == 2) return "part";
+                  if (c == 3) return "cloud";
+                  if (c < 50) return "fog";
+                  if ((c >= 71 && c <= 77) || c == 85 || c == 86) return "snow";
+                  if (c >= 95) return "storm";
+                  return "rain";
+              }
+
+              static int icon(int c, boolean day) {
+                  switch (kind(c)) {
+                      case "clear": return day ? R.drawable.wx_clear_day : R.drawable.wx_clear_night;
+                      case "part": return day ? R.drawable.wx_part_day : R.drawable.wx_part_night;
+                      case "cloud": return R.drawable.wx_cloud;
+                      case "fog": return R.drawable.wx_fog;
+                      case "snow": return R.drawable.wx_snow;
+                      case "storm": return R.drawable.wx_storm;
+                      default: return R.drawable.wx_rain;
+                  }
+              }
+
+              static int bg(int c, boolean day) {
+                  String k = kind(c);
+                  if (!day && (k.equals("clear") || k.equals("part"))) return R.drawable.bg_night;
+                  switch (k) {
+                      case "clear": return R.drawable.bg_clear;
+                      case "part": return R.drawable.bg_part;
+                      case "cloud": return R.drawable.bg_cloud;
+                      case "fog": return R.drawable.bg_fog;
+                      case "snow": return R.drawable.bg_snow;
+                      case "storm": return R.drawable.bg_storm;
+                      default: return R.drawable.bg_rain;
+                  }
+              }
+
+              static String text(int c) {
+                  switch (c) {
+                      case 0: return "Açık";
+                      case 1: return "Çoğunlukla açık";
+                      case 2: return "Parçalı bulutlu";
+                      case 3: return "Kapalı";
+                      case 45: return "Sisli";
+                      case 48: return "Kırağılı sis";
+                      case 51: return "Hafif çisenti";
+                      case 53: return "Çisenti";
+                      case 55: return "Yoğun çisenti";
+                      case 56: case 57: return "Donan çisenti";
+                      case 61: return "Hafif yağmur";
+                      case 63: return "Yağmur";
+                      case 65: return "Kuvvetli yağmur";
+                      case 66: case 67: return "Donan yağmur";
+                      case 71: return "Hafif kar";
+                      case 73: return "Kar";
+                      case 75: return "Yoğun kar";
+                      case 77: return "Kar taneleri";
+                      case 80: return "Hafif sağanak";
+                      case 81: return "Sağanak yağmur";
+                      case 82: return "Şiddetli sağanak";
+                      case 85: return "Hafif kar sağanağı";
+                      case 86: return "Yoğun kar sağanağı";
+                      case 95: return "Gök gürültülü sağanak";
+                      case 96: case 99: return "Dolu ile fırtına";
+                      default: return "";
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/WeatherWidget.java <<'EOF'
+          package tr.hava.widget;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.widget.RemoteViews;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.time.LocalDate;
+          import java.time.LocalTime;
+          import java.time.format.DateTimeFormatter;
+          import java.util.Locale;
+
+          public class WeatherWidget extends AppWidgetProvider {
+
+              static final String ACTION_REFRESH = "tr.hava.widget.REFRESH";
+
+              private static final int[][] DAY_IDS = {
+                      {R.id.d1n, R.id.d1i, R.id.d1t},
+                      {R.id.d2n, R.id.d2i, R.id.d2t},
+                      {R.id.d3n, R.id.d3i, R.id.d3t},
+                      {R.id.d4n, R.id.d4i, R.id.d4t},
+              };
+              private static final String[] GUN = {"Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"};
+
+              static void updateAll(Context ctx) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(ctx);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(ctx, WeatherWidget.class));
+                  if (ids == null || ids.length == 0) return;
+                  Intent i = new Intent(ctx, WeatherWidget.class);
+                  i.setAction(AppWidgetManager.ACTION_APPWIDGET_UPDATE);
+                  i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids);
+                  ctx.sendBroadcast(i);
+              }
+
+              @Override
+              public void onReceive(Context ctx, Intent intent) {
+                  if (ACTION_REFRESH.equals(intent.getAction())) {
+                      AppWidgetManager m = AppWidgetManager.getInstance(ctx);
+                      int[] ids = m.getAppWidgetIds(new ComponentName(ctx, WeatherWidget.class));
+                      onUpdate(ctx, m, ids);
+                      return;
+                  }
+                  super.onReceive(ctx, intent);
+              }
+
+              @Override
+              public void onUpdate(Context ctx, AppWidgetManager mgr, int[] ids) {
+                  final PendingResult pr = goAsync();
+                  final Context app = ctx.getApplicationContext();
+                  new Thread(() -> {
+                      try {
+                          RemoteViews loading = new RemoteViews(app.getPackageName(), R.layout.widget);
+                          loading.setTextViewText(R.id.updated, "…");
+                          mgr.partiallyUpdateAppWidget(ids, loading);
+
+                          String json;
+                          String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+                          boolean stale = false;
+                          try {
+                              json = fetch(app);
+                              Prefs.saveCache(app, json, time);
+                          } catch (Exception e) {
+                              json = Prefs.cache(app);
+                              time = Prefs.cacheTime(app);
+                              stale = true;
+                          }
+                          RemoteViews v = build(app, json, time, stale);
+                          for (int id : ids) mgr.updateAppWidget(id, v);
+                      } catch (Exception ignored) {
+                      } finally {
+                          pr.finish();
+                      }
+                  }).start();
+              }
+
+              private static String fetch(Context c) throws Exception {
+                  String u = String.format(Locale.US,
+                          "https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f" +
+                          "&current=temperature_2m,apparent_temperature,is_day,weather_code,wind_speed_10m" +
+                          "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                          "&timezone=auto&forecast_days=5&wind_speed_unit=kmh",
+                          Prefs.lat(c), Prefs.lon(c));
+                  HttpURLConnection con = (HttpURLConnection) new URL(u).openConnection();
+                  con.setConnectTimeout(10000);
+                  con.setReadTimeout(15000);
+                  try {
+                      if (con.getResponseCode() != 200) throw new Exception("HTTP " + con.getResponseCode());
+                      StringBuilder sb = new StringBuilder();
+                      try (BufferedReader r = new BufferedReader(new InputStreamReader(con.getInputStream(), "UTF-8"))) {
+                          String line;
+                          while ((line = r.readLine()) != null) sb.append(line);
+                      }
+                      return sb.toString();
+                  } finally {
+                      con.disconnect();
+                  }
+              }
+
+              private static RemoteViews build(Context c, String json, String time, boolean stale) {
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget);
+
+                  Intent open = new Intent(c, MainActivity.class);
+                  open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  v.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(c, 0, open,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+
+                  Intent ref = new Intent(c, WeatherWidget.class);
+                  ref.setAction(ACTION_REFRESH);
+                  v.setOnClickPendingIntent(R.id.refresh, PendingIntent.getBroadcast(c, 1, ref,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+
+                  v.setTextViewText(R.id.place, Prefs.name(c));
+
+                  if (json == null) {
+                      v.setTextViewText(R.id.updated, "Bağlantı yok");
+                      v.setTextViewText(R.id.temp, "--°");
+                      v.setTextViewText(R.id.cond, "Yenilemek için ↻");
+                      return v;
+                  }
+
+                  try {
+                      JSONObject o = new JSONObject(json);
+                      JSONObject cur = o.getJSONObject("current");
+                      JSONObject d = o.getJSONObject("daily");
+                      int code = cur.getInt("weather_code");
+                      boolean day = cur.optInt("is_day", 1) == 1;
+
+                      v.setInt(R.id.root, "setBackgroundResource", Wx.bg(code, day));
+                      v.setImageViewResource(R.id.icon, Wx.icon(code, day));
+                      v.setTextViewText(R.id.temp, Math.round(cur.getDouble("temperature_2m")) + "°");
+                      v.setTextViewText(R.id.cond, Wx.text(code));
+                      v.setTextViewText(R.id.updated, (stale ? "Eski · " : "") + time);
+
+                      JSONArray max = d.getJSONArray("temperature_2m_max");
+                      JSONArray min = d.getJSONArray("temperature_2m_min");
+                      JSONArray pp = d.getJSONArray("precipitation_probability_max");
+                      JSONArray codes = d.getJSONArray("weather_code");
+                      JSONArray dates = d.getJSONArray("time");
+
+                      String details = "Hissedilen " + Math.round(cur.getDouble("apparent_temperature")) + "°\n"
+                              + "↑" + Math.round(max.getDouble(0)) + "°  ↓" + Math.round(min.getDouble(0)) + "°\n"
+                              + "☂ %" + pp.optInt(0, 0) + " · " + Math.round(cur.getDouble("wind_speed_10m")) + " km/s";
+                      v.setTextViewText(R.id.details, details);
+
+                      for (int i = 0; i < 4 && i + 1 < dates.length(); i++) {
+                          int k = i + 1;
+                          LocalDate ld = LocalDate.parse(dates.getString(k));
+                          v.setTextViewText(DAY_IDS[i][0], GUN[ld.getDayOfWeek().getValue() - 1]);
+                          v.setImageViewResource(DAY_IDS[i][1], Wx.icon(codes.getInt(k), true));
+                          v.setTextViewText(DAY_IDS[i][2], Math.round(max.getDouble(k)) + "° " + Math.round(min.getDouble(k)) + "°");
+                      }
+                  } catch (Exception e) {
+                      v.setTextViewText(R.id.updated, "Veri hatası");
+                  }
+                  return v;
+              }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          import os, math
+          R = os.environ['R']
+          A = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+          def w(p, s):
+              open(R + '/' + p, 'w', encoding='utf-8').write('<?xml version="1.0" encoding="utf-8"?>\n' + s + '\n')
+          w('values/strings.xml', '<resources><string name="app_name">Hava</string><string name="widget_desc">Hava durumu</string></resources>')
+          w('xml/widget_info.xml', f'<appwidget-provider {A} android:minWidth="250dp" android:minHeight="110dp" android:minResizeWidth="180dp" android:minResizeHeight="110dp" android:targetCellWidth="4" android:targetCellHeight="2" android:updatePeriodMillis="1800000" android:initialLayout="@layout/widget" android:previewLayout="@layout/widget" android:description="@string/widget_desc" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen" />')
+          w('mipmap-anydpi-v26/ic_launcher.xml', f'<adaptive-icon {A}><background android:drawable="@drawable/bg_clear" /><foreground android:drawable="@drawable/ic_fg" /></adaptive-icon>')
+          w('drawable/ic_fg.xml', f'<inset {A} android:drawable="@drawable/wx_part_day" android:inset="22dp" />')
+          BG = {'clear': ('#1f6fd1', '#62b3ff'), 'part': ('#2f6fb8', '#7fb2e0'), 'cloud': ('#56677f', '#8d9db3'), 'fog': ('#6d7a88', '#a6b0ba'),
+                'rain': ('#2c4763', '#557595'), 'snow': ('#5f86ab', '#a9c4dc'), 'storm': ('#1e2534', '#424c66'), 'night': ('#0b1838', '#2a4277')}
+          for k, (a, b) in BG.items():
+              w(f'drawable/bg_{k}.xml', f'<shape {A} android:shape="rectangle"><gradient android:angle="270" android:startColor="{a}" android:endColor="{b}" /><corners android:radius="24dp" /></shape>')
+          def C(cx, cy, r):
+              return f'M{cx-r},{cy}a{r},{r} 0 1,0 {2*r},0a{r},{r} 0 1,0 {-2*r},0z'
+          CL = 'M18,50h30a11,11 0 0,0 0,-22a15,15 0 0,0 -28,3a9.5,9.5 0 0,0 -2,19z'
+          def P(d, f=None, s=None, sw=3.5):
+              x = f'<path android:pathData="{d}"'
+              if f: x += f' android:fillColor="{f}"'
+              if s: x += f' android:strokeColor="{s}" android:strokeWidth="{sw}" android:strokeLineCap="round" android:strokeLineJoin="round"'
+              return x + ' />'
+          def G(c, tx=0, ty=0, sc=1):
+              return f'<group android:translateX="{tx}" android:translateY="{ty}" android:scaleX="{sc}" android:scaleY="{sc}">{c}</group>'
+          rays = ' '.join(f'M{32+16*math.cos(a):.2f},{30+16*math.sin(a):.2f}L{32+21*math.cos(a):.2f},{30+21*math.sin(a):.2f}' for a in [i*math.pi/4 for i in range(8)])
+          SUN = P(C(32, 30, 11), '#FFD34D') + P(rays, s='#FFD34D')
+          MOON = P('M38,12a16,16 0 1,0 14,22a13,13 0 0,1 -14,-22z', '#F3E7B4')
+          def cl(f, ty=0, tx=0):
+              return G(P(CL, f), tx, ty)
+          I = {
+              'clear_day': G(SUN, 0, 2), 'clear_night': MOON,
+              'part_day': G(SUN, -6, -8, 0.85) + cl('#FFFFFF'), 'part_night': G(MOON, -4, -6, 0.85) + cl('#FFFFFF'),
+              'cloud': cl('#DFE7F1', -6, -8) + cl('#FFFFFF'),
+              'fog': cl('#E6EBF0', -8) + P('M12,50L52,50 M18,57L46,57', s='#FFFFFF'),
+              'rain': cl('#EEF3F8', -8) + P('M22,48L19,57 M33,48L30,57 M44,48L41,57', s='#8FD0FF'),
+              'snow': cl('#F4F8FC', -8) + ''.join(P(C(x, y, r), '#FFFFFF') for x, y, r in [(21, 51, 3), (33, 56, 3), (45, 51, 3), (27, 60, 2.4), (40, 61, 2.4)]),
+              'storm': cl('#C9D2DE', -8) + P('M34,44l-8,11h7l-4,9 11,-13h-7l4,-7z', '#FFD34D'),
+          }
+          for k, c in I.items():
+              w(f'drawable/wx_{k}.xml', f'<vector {A} android:width="64dp" android:height="64dp" android:viewportWidth="64" android:viewportHeight="64">{c}</vector>')
+          w('drawable/ic_refresh.xml', f'<vector {A} android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">' + P('M20,11a8,8 0 1,0 -2.3,5.7 M20,4v7h-7', s='#FFFFFF', sw=2) + '</vector>')
+          WC = 'android:layout_width="wrap_content" android:layout_height="wrap_content"'
+          def day(i):
+              return (f'<LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:gravity="center_horizontal">'
+                      f'<TextView android:id="@+id/d{i}n" {WC} android:textColor="#D9FFFFFF" android:textSize="12sp" android:text="-" />'
+                      f'<ImageView android:id="@+id/d{i}i" android:layout_width="26dp" android:layout_height="26dp" android:src="@drawable/wx_cloud" />'
+                      f'<TextView android:id="@+id/d{i}t" {WC} android:textColor="#FFFFFF" android:textSize="12sp" android:textStyle="bold" android:maxLines="1" android:text="" />'
+                      '</LinearLayout>')
+          w('layout/widget.xml',
+            f'<LinearLayout {A} android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="12dp" android:background="@drawable/bg_clear">'
+            '<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">'
+            '<TextView android:id="@+id/place" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:textColor="#FFFFFF" android:textSize="15sp" android:textStyle="bold" android:maxLines="1" android:ellipsize="end" android:text="Hava" />'
+            f'<TextView android:id="@+id/updated" {WC} android:textColor="#CCFFFFFF" android:textSize="12sp" android:layout_marginEnd="6dp" android:text="" />'
+            '<ImageView android:id="@+id/refresh" android:layout_width="28dp" android:layout_height="28dp" android:padding="3dp" android:src="@drawable/ic_refresh" />'
+            '</LinearLayout>'
+            '<LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical">'
+            '<ImageView android:id="@+id/icon" android:layout_width="54dp" android:layout_height="54dp" android:src="@drawable/wx_part_day" />'
+            f'<LinearLayout {WC} android:orientation="vertical" android:layout_marginStart="8dp">'
+            f'<TextView android:id="@+id/temp" {WC} android:textColor="#FFFFFF" android:textSize="36sp" android:textStyle="bold" android:includeFontPadding="false" android:text="--°" />'
+            f'<TextView android:id="@+id/cond" {WC} android:textColor="#FFFFFF" android:textSize="13sp" android:maxLines="1" android:text="Yükleniyor…" />'
+            '</LinearLayout>'
+            '<TextView android:id="@+id/details" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="end" android:textColor="#E6FFFFFF" android:textSize="12sp" android:lineSpacingExtra="2dp" android:text="" />'
+            '</LinearLayout>'
+            '<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">'
+            + ''.join(day(i) for i in range(1, 5)) +
+            '</LinearLayout></LinearLayout>')
+          print('kaynaklar hazir')
+          EOF
+          find . -type f | sort
+
+      - name: APK derle
+        working-directory: android
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: APK adini duzenle
+        run: cp android/app/build/outputs/apk/release/app-release.apk Hava-Widget.apk
+
+      - name: Yayinla
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: widget-${{ github.run_number }}
+          name: Hava Widget ${{ github.run_number }}
+          files: Hava-Widget.apk
+          make_latest: true
