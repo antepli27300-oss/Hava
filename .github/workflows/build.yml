@@ -70,8 +70,8 @@ jobs:
                   applicationId 'tr.hava.widget'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
               signingConfigs {
                   rel {
@@ -217,7 +217,6 @@ jobs:
                       }
                   });
 
-                  if (!hasLocation()) askLocation();
                   if (savedInstanceState != null) web.restoreState(savedInstanceState);
                   else web.loadUrl(URL);
               }
